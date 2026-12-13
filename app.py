@@ -489,6 +489,8 @@ def build_blast_portfolio(frames: dict[str, pd.DataFrame], config: dict, target_
         return None, None
 
     for day in dates:
+        if day < config.get("backtest_start_date", dates[0]):
+            continue
         exited_today = set()
         for symbol, pos in list(positions.items()):
             item = prepared[symbol]
@@ -614,7 +616,13 @@ with st.sidebar:
     universe = st.selectbox("Stock universe", ["F&O stocks", "Nifty 100", "Custom symbols"])
     custom = st.text_area("Custom symbols (comma separated)", "RELIANCE,HDFCBANK,INFY") if universe == "Custom symbols" else ""
     ma_type = st.selectbox("44-period average", ["SMA", "EMA"])
-    lookback = st.selectbox("Daily history", ["1y", "2y", "5y"], index=1 if strategy.startswith("Blast") else 0)
+    if strategy.startswith("Blast"):
+        backtest_duration = st.selectbox("Backtest duration", ["1 week", "1 month", "3 months", "6 months", "1 year", "15 months", "18 months", "2 years"], index=4)
+        long_window = backtest_duration in {"1 year", "15 months", "18 months", "2 years"}
+        lookback = st.selectbox("Daily history", ["2y", "5y"], index=1 if backtest_duration in {"15 months", "18 months", "2 years"} else (1 if long_window else 0))
+    else:
+        backtest_duration = None
+        lookback = st.selectbox("Daily history", ["1y", "2y", "5y"], index=0)
     refresh = st.button("Refresh data", type="primary", width="stretch")
     if strategy.startswith("Blast"):
         slope_days = st.slider("Daily MA slope (sessions)", 3, 15, 5)
@@ -667,9 +675,14 @@ if not frames:
     st.error("Yahoo returned no candles. Try refreshing later.")
     st.stop()
 latest = max(x.index[-1] for x in frames.values())
+if strategy.startswith("Blast"):
+    duration_offsets = {"1 week": pd.Timedelta(days=7), "1 month": pd.DateOffset(months=1), "3 months": pd.DateOffset(months=3), "6 months": pd.DateOffset(months=6), "1 year": pd.DateOffset(years=1), "15 months": pd.DateOffset(months=15), "18 months": pd.DateOffset(months=18), "2 years": pd.DateOffset(years=2)}
+    backtest_start = latest - duration_offsets[backtest_duration]
+    warmup_start = backtest_start - pd.DateOffset(months=15)
+    frames = {symbol: frame.loc[frame.index >= warmup_start].copy() for symbol, frame in frames.items()}
 st.caption(f"Latest daily candle: {latest:%d %b %Y} · Yahoo Finance · cached 15 minutes")
 if strategy.startswith("Blast"):
-    config = {"ma_type": ma_type, "slope_days": slope_days, "weekly_filter": weekly_filter, "weekly_slope_weeks": 2, "bottom_tolerance_pct": bottom_tolerance_pct, "bottom_ma_band_pct": bottom_ma_band_pct, "min_bottom_gap": min_bottom_gap, "max_bottom_gap": max_bottom_gap, "min_neckline_pct": min_neckline_pct, "confirm_window": confirm_window, "confirm_tolerance_pct": confirm_tolerance_pct, "entry_mode": entry_mode, "require_rsi_divergence": require_rsi, "rsi_difference": rsi_difference, "min_price": min_price, "min_turnover_cr": min_turnover_cr, "exclude_circuit_like": exclude_circuits, "max_pattern_age": max_pattern_age, "pivot_left": 2, "pivot_right": 2, "stop_buffer_pct": stop_buffer_pct}
+    config = {"ma_type": ma_type, "slope_days": slope_days, "backtest_start_date": backtest_start, "weekly_filter": weekly_filter, "weekly_slope_weeks": 2, "bottom_tolerance_pct": bottom_tolerance_pct, "bottom_ma_band_pct": bottom_ma_band_pct, "min_bottom_gap": min_bottom_gap, "max_bottom_gap": max_bottom_gap, "min_neckline_pct": min_neckline_pct, "confirm_window": confirm_window, "confirm_tolerance_pct": confirm_tolerance_pct, "entry_mode": entry_mode, "require_rsi_divergence": require_rsi, "rsi_difference": rsi_difference, "min_price": min_price, "min_turnover_cr": min_turnover_cr, "exclude_circuit_like": exclude_circuits, "max_pattern_age": max_pattern_age, "pivot_left": 2, "pivot_right": 2, "stop_buffer_pct": stop_buffer_pct}
     excluded = {x.strip().upper() for x in excluded_text.split(",") if x.strip()}
     if view == "Scanner":
         matches, detected, confirmed = scan_blast(frames, config, volume_multiple, excluded)
@@ -682,7 +695,7 @@ if strategy.startswith("Blast"):
             st.download_button("Download candidates CSV", matches.to_csv(index=False), "blast_candidates.csv", "text/csv")
     else:
         st.subheader("Blast portfolio backtest")
-        st.caption("Risk budget is 1% of current marked equity per entry; quantity is risk budget divided by entry-to-stop distance and capped by available cash. The 2R and 3R tests start independently. No partial profit is booked at 2R. The 3R scenario trails to a confirmed swing low after 2R. Same-day stop/target collisions assume stop first. Earnings/news exclusions are manual.")
+        st.caption("Selected window: **" + backtest_duration + "** (entries from " + backtest_start.strftime("%d %b %Y") + " onward). Earlier candles warm up indicators and identify setups. Risk budget is 1% of current marked equity per entry; quantity is risk budget divided by entry-to-stop distance and capped by available cash. The 2R and 3R tests start independently. No partial profit is booked at 2R. The 3R scenario trails to a confirmed swing low after 2R. Same-day stop/target collisions assume stop first. Earnings/news exclusions are manual.")
         with st.spinner("Simulating separate 2R and 3R portfolios…"):
             result2 = build_blast_portfolio(frames, config, 2, initial_capital, risk_pct, volume_multiple, entry_window, max_holding, friction_bps, excluded)
             result3 = build_blast_portfolio(frames, config, 3, initial_capital, risk_pct, volume_multiple, entry_window, max_holding, friction_bps, excluded)
