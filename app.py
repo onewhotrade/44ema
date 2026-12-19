@@ -109,7 +109,8 @@ def scan(frames: dict[str, pd.DataFrame], ma_type: str, slope_days: int, support
 
 def build_backtest(frames: dict[str, pd.DataFrame], ma_type: str, slope_days: int,
                    support_pct: float, max_distance_pct: float, exit_policy: str,
-                   target_r: float, max_holding: int, friction_bps: float) -> pd.DataFrame:
+                   target_r: float, max_holding: int, friction_bps: float,
+                   start_date: pd.Timestamp | None = None) -> pd.DataFrame:
     trades = []
     for symbol, source in frames.items():
         d = source.copy()
@@ -137,6 +138,9 @@ def build_backtest(frames: dict[str, pd.DataFrame], ma_type: str, slope_days: in
             setup_bar = d.iloc[i]
             entry_idx = i + 1
             entry_bar = d.iloc[entry_idx]
+            if start_date is not None and d.index[entry_idx] < start_date:
+                i += 1
+                continue
             trigger = float(setup_bar["High"])
             stop = float(setup_bar["Low"])
             if float(entry_bar["High"]) < trigger:
@@ -611,18 +615,19 @@ def build_blast_portfolio(frames: dict[str, pd.DataFrame], config: dict, target_
 
 st.title("44 MA Scanner")
 st.caption("Daily swing setups · rule based watchlists · no orders are placed")
+view = st.radio("View", ["Scanner", "Backtest"], horizontal=True, label_visibility="collapsed")
 with st.sidebar:
     strategy = st.selectbox("Strategy", ["44 MA Pullback", "Blast · Double Bottom"])
     universe = st.selectbox("Stock universe", ["F&O stocks", "Nifty 100", "Custom symbols"])
     custom = st.text_area("Custom symbols (comma separated)", "RELIANCE,HDFCBANK,INFY") if universe == "Custom symbols" else ""
-    ma_type = st.selectbox("44-period average", ["SMA", "EMA"])
+    ma_type = st.selectbox("44-period average", ["SMA", "EMA"], index=1)
     if strategy.startswith("Blast"):
         backtest_duration = st.selectbox("Backtest duration", ["1 week", "1 month", "3 months", "6 months", "1 year", "15 months", "18 months", "2 years"], index=4)
         long_window = backtest_duration in {"1 year", "15 months", "18 months", "2 years"}
         lookback = st.selectbox("Daily history", ["2y", "5y"], index=1 if backtest_duration in {"15 months", "18 months", "2 years"} else (1 if long_window else 0))
     else:
         backtest_duration = None
-        lookback = st.selectbox("Daily history", ["1y", "2y", "5y"], index=0)
+        lookback = "5y" if view == "Backtest" else st.selectbox("Daily history", ["1y", "2y", "5y"], index=0)
     refresh = st.button("Refresh data", type="primary", width="stretch")
     if strategy.startswith("Blast"):
         slope_days = st.slider("Daily MA slope (sessions)", 3, 15, 5)
@@ -668,7 +673,6 @@ else:
 if not symbols:
     st.info("Add stock symbols to start scanning.")
     st.stop()
-view = st.radio("View", ["Scanner", "Backtest"], horizontal=True, label_visibility="collapsed")
 with st.spinner(f"Loading {lookback} of Yahoo daily candles for {len(symbols)} stocks…"):
     frames = download_history(tuple(symbols), lookback)
 if not frames:
@@ -725,10 +729,37 @@ else:
         if matches.empty: st.info("No stocks match the selected rules.")
         else: st.dataframe(matches, hide_index=True, width="stretch")
     else:
-        exit_policy = st.selectbox("Exit rule",["Stop or close below 44 MA","Stop or fixed R target"]); target_r = st.slider("Target (R)",1.0,5.0,2.0,0.5,disabled=exit_policy!="Stop or fixed R target"); holding = st.slider("Max holding sessions",5,120,60,5); costs = st.number_input("Round trip costs (bps)",0.0,500.0,0.0,5.0)
-        trades = build_backtest(frames,ma_type,slope_days,support_pct,max_distance_pct,exit_policy,target_r,holding,costs)
-        if trades.empty: st.info("No completed trades for this period.")
-        else: st.dataframe(trades,hide_index=True,width="stretch")
+        st.subheader("Two year risk-reward comparison")
+        backtest_start = latest - pd.DateOffset(years=2)
+        st.caption(f"Entries from {backtest_start:%d %b %Y} to {latest:%d %b %Y}. Each target is simulated independently using the selected {ma_type} pullback rules.")
+        holding = st.slider("Max holding sessions", 5, 120, 60, 5)
+        costs = st.number_input("Round trip costs and slippage (bps)", 0.0, 500.0, 0.0, 5.0)
+        results = {}
+        with st.spinner("Simulating 2R and 3R targets…"):
+            for target in (2, 3):
+                results[target] = build_backtest(frames, ma_type, slope_days, support_pct, max_distance_pct,
+                                                 "Stop or fixed R target", target, holding, costs, backtest_start)
+        comparison = []
+        for target, trades in results.items():
+            if trades.empty:
+                comparison.append({"Risk-reward": f"1:{target}", "Trades": 0, "Target accuracy / %": None, "Win rate / %": None})
+                continue
+            hits = int((trades["Exit reason"] == f"{target}R target").sum())
+            comparison.append({"Risk-reward": f"1:{target}", "Trades": len(trades), "Target hits": hits,
+                               "Target accuracy / %": hits / len(trades) * 100,
+                               **summarize_trades(trades)})
+        st.dataframe(pd.DataFrame(comparison), hide_index=True, width="stretch")
+        st.caption("Target accuracy is the share of closed trades that hit the target. Win rate counts all trades with positive net returns. Both include time exits in the denominator.")
+        for target, trades in results.items():
+            st.markdown(f"### 1:{target} trades")
+            if trades.empty:
+                st.info("No completed trades in this scenario.")
+                continue
+            st.line_chart(trades.set_index("Exit date")["Net result / R"].cumsum(), y_label="Cumulative R")
+            st.dataframe(trades, hide_index=True, width="stretch")
+            st.download_button(f"Download 1:{target} trades", trades.to_csv(index=False),
+                               f"44ma_1_to_{target}_trades.csv", "text/csv", key=f"pullback_{target}")
+        st.caption("Entry is tested on the next daily candle above the setup high, with the setup low as stop. When both stop and target are touched, the stop is assumed first. Open trades at the end of the data close at the last close. Current universe membership introduces survivorship bias. Results can include overlapping trades and do not model portfolio cash constraints.")
 st.divider()
 st.caption("Scanner and simulation only. Yahoo Finance is an unofficial source of daily candles. Historical results depend on assumptions and do not predict future returns. Verify prices with your broker.")
 
